@@ -2,6 +2,7 @@
 #include <vsm/transport.hpp>
 #include <vsm/zmq_timers.hpp>
 
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -13,21 +14,30 @@ public:
     const char* getAddress() const { return _address.c_str(); }
 
     int connect(const char* dst_addr) override {
+        const std::lock_guard<std::mutex> lock(_tx_mutex);
         return zmq_connect(_tx_socket.handle(), dst_addr);
     }
     int disconnect(const char* dst_addr) override {
+        const std::lock_guard<std::mutex> lock(_tx_mutex);
         return zmq_disconnect(_tx_socket.handle(), dst_addr);
     }
 
     int transmit(const void* buffer, size_t len, const char* group = "") override {
+        const std::lock_guard<std::mutex> lock(_tx_mutex);
         zmq::message_t msg(buffer, len);
         msg.set_group(group);
         return zmq_sendmsg(_tx_socket.handle(), msg.handle(), 0);
     }
 
     int addReceiver(ReceiverCallback receiver_callback, const char* group = "") override {
-        _receiver_callbacks[group] = receiver_callback;
-        return zmq_join(_rx_socket.handle(), group);
+        if (!group) {
+            return -1;
+        }
+        int rc = zmq_join(_rx_socket.handle(), group);
+        if (rc == 0) {
+            _receiver_callbacks[group] = std::move(receiver_callback);
+        }
+        return rc;
     }
 
     int addTimer(size_t interval_ms, TimerCallback timer_callback) override {
@@ -50,6 +60,7 @@ private:
     zmq::socket_t _rx_socket;
     zmq::message_t _rx_message;
     ZmqTimers _timers;
+    std::mutex _tx_mutex;
     std::unordered_map<std::string, ReceiverCallback> _receiver_callbacks;
 };
 

@@ -1,5 +1,6 @@
 #include <vsm/ego_sphere.hpp>
 #include <algorithm>
+#include <cmath>
 
 namespace vsm {
 
@@ -83,12 +84,17 @@ std::vector<fb::Offset<Entity>> EgoSphere::receiveEntityUpdates(fb::FlatBufferBu
             continue;
         }
         // reject and delete if entity range is exceeded
-        if (entity->range() && (entity->range() * entity->range() <
-                                       distanceSqr(*entity->coordinates(),
-                                               peer_tracker.getNodeInfo().coordinates))) {
-            delete_and_forward_if_exists();
-            IF_PTR(_logger, log, Logger::TRACE, Error{STRERR(ENTITY_RANGE_EXCEEDED)}, entity);
-            continue;
+        if (entity->range()) {
+            const float range = entity->range();
+            const float range_sqr = range * range;
+            const float dist_sqr =
+                    distanceSqr(*entity->coordinates(), peer_tracker.getNodeInfo().coordinates);
+            if (!std::isfinite(range) || range < 0 || !std::isfinite(dist_sqr) ||
+                    !(dist_sqr <= range_sqr)) {
+                delete_and_forward_if_exists();
+                IF_PTR(_logger, log, Logger::TRACE, Error{STRERR(ENTITY_RANGE_EXCEEDED)}, entity);
+                continue;
+            }
         }
         // checks pass, proceed to update entity
         EntityUpdate new_entity{{}, current_time, msg->timestamp(), msg->hops()};
@@ -101,7 +107,7 @@ std::vector<fb::Offset<Entity>> EgoSphere::receiveEntityUpdates(fb::FlatBufferBu
         }
         // update entity in storage only if expiry exists
         const EntityT* entity_to_forward = &new_entity.entity;
-        if (entity->expiry()) {
+        if (new_entity.entity.expiry) {
             if (old_entity == _entities.end()) {
                 old_entity = _entities.emplace(name, std::move(new_entity)).first;
                 IF_PTR(_logger, log, Logger::DEBUG, Error{STRERR(ENTITY_CREATED)}, entity);
@@ -149,6 +155,9 @@ void EgoSphere::expireEntities(int64_t current_time, const NodeInfoT& source) {
 }
 
 bool EgoSphere::insertEntityTimestamp(std::string name, int64_t timestamp) {
+    if (_config.timestamp_lookup_size == 0) {
+        return false;
+    }
     if (!_timestamps.insert({std::move(name), timestamp}).second) {
         return false;
     }

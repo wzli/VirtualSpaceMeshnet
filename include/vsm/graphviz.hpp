@@ -1,5 +1,7 @@
 #pragma once
 #include <vsm/msg_types_generated.h>
+#include <cerrno>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <unordered_map>
@@ -11,25 +13,29 @@ public:
     struct Node {
         NodeInfoT info;
         std::vector<std::string> peers;
+        bool initialized = false;
     };
 
     bool receivePeerUpdates(const Message* msg) {
         if (!msg || !msg->peers() || !msg->source() || !msg->source()->address() ||
-                !msg->source()->coordinates()) {
+                !msg->source()->coordinates() || msg->source()->coordinates()->size() < 2) {
             return false;
         }
         auto& node = _nodes[msg->source()->address()->c_str()];
-        if (msg->source()->sequence() <= node.info.sequence) {
+        if (node.initialized && msg->source()->sequence() <= node.info.sequence) {
             return false;
         }
         msg->source()->UnPackTo(&(node.info));
+        node.initialized = true;
         node.peers.clear();
         for (auto peer : *msg->peers()) {
-            if (peer->address() && peer->coordinates()) {
+            if (peer && peer->address() && peer->coordinates() &&
+                    peer->coordinates()->size() >= 2) {
                 node.peers.emplace_back(peer->address()->c_str());
                 auto& peer_node = _nodes[node.peers.back()];
-                if (peer->sequence() > peer_node.info.sequence) {
+                if (!peer_node.initialized || peer->sequence() > peer_node.info.sequence) {
                     peer->UnPackTo(&(peer_node.info));
+                    peer_node.initialized = true;
                 }
             }
         }
@@ -40,8 +46,9 @@ public:
         std::ofstream file;
         file.open(file_name);
         if (file.fail()) {
-            std::cout << strerror(errno) << " - Error saving graph\r\n";
-            return errno;
+            int err = errno;
+            std::cout << std::strerror(err) << " - Error saving graph\r\n";
+            return err;
         }
         file << "digraph {\r\n  overlap = false;\r\n  spline = true;\r\n  node [shape=circle]\r\n";
         for (const auto& node : _nodes) {
@@ -53,7 +60,10 @@ public:
             if (!node.second.info.name.empty()) {
                 file << "label=\"" << node.second.info.name << "\" ";
             }
-            file << "pos=\"" << coords[0] << "," << coords[1] << "!\"]\r\n";
+            if (coords.size() >= 2) {
+                file << "pos=\"" << coords[0] << "," << coords[1] << "!\"";
+            }
+            file << "]\r\n";
             for (const auto& peer : node.second.peers) {
                 if (peer != ignore_address && peer != node.first) {
                     file << "  \"" << node.first << "\" -> \"" << peer << "\"\r\n";

@@ -5,9 +5,12 @@
 
 #define STRERR(e) #e, e
 
-#define IF_PTR(ptr, func, ...) \
-    if (ptr)                   \
-    ptr->func(__VA_ARGS__)
+#define IF_PTR(ptr, func, ...)        \
+    do {                              \
+        if (ptr) {                    \
+            (ptr)->func(__VA_ARGS__); \
+        }                             \
+    } while (0)
 
 namespace vsm {
 

@@ -2,7 +2,7 @@
 #include <zmq.hpp>
 
 #include <functional>
-#include <vector>
+#include <unordered_map>
 
 namespace vsm {
 
@@ -11,30 +11,49 @@ public:
     ZmqTimers()
             : _timers(zmq_timers_new()) {}
 
-    ~ZmqTimers() { zmq_timers_destroy(&_timers); }
+    ~ZmqTimers() {
+        if (_timers) {
+            zmq_timers_destroy(&_timers);
+        }
+    }
+
+    ZmqTimers(const ZmqTimers&) = delete;
+    ZmqTimers& operator=(const ZmqTimers&) = delete;
+    ZmqTimers(ZmqTimers&&) = delete;
+    ZmqTimers& operator=(ZmqTimers&&) = delete;
 
     int add(size_t interval, std::function<void(int)> handler) {
-        _callbacks.emplace_back(std::move(handler));
-        return zmq_timers_add(_timers, interval, callback_wrapper, this);
+        if (!_timers) {
+            return -1;
+        }
+        int timer_id = zmq_timers_add(_timers, interval, callback_wrapper, this);
+        if (timer_id >= 1) {
+            _callbacks[timer_id] = std::move(handler);
+        }
+        return timer_id;
     }
 
-    int cancel(int timer_id) { return zmq_timers_cancel(_timers, timer_id); }
+    int cancel(int timer_id) { return _timers ? zmq_timers_cancel(_timers, timer_id) : -1; }
 
     int set_interval(int timer_id, size_t interval) {
-        return zmq_timers_set_interval(_timers, timer_id, interval);
+        return _timers ? zmq_timers_set_interval(_timers, timer_id, interval) : -1;
     }
 
-    int reset(int timer_id) { return zmq_timers_reset(_timers, timer_id); }
+    int reset(int timer_id) { return _timers ? zmq_timers_reset(_timers, timer_id) : -1; }
 
-    long timeout() { return zmq_timers_timeout(_timers); }
+    long timeout() { return _timers ? zmq_timers_timeout(_timers) : -1; }
 
-    int execute() { return zmq_timers_execute(_timers); }
+    int execute() { return _timers ? zmq_timers_execute(_timers) : -1; }
 
 private:
     static void callback_wrapper(int timer_id, void* arg) {
-        reinterpret_cast<ZmqTimers*>(arg)->_callbacks[timer_id - 1](timer_id);
+        auto* self = reinterpret_cast<ZmqTimers*>(arg);
+        auto it = self->_callbacks.find(timer_id);
+        if (it != self->_callbacks.end() && it->second) {
+            it->second(timer_id);
+        }
     }
-    std::vector<std::function<void(int)>> _callbacks;
+    std::unordered_map<int, std::function<void(int)>> _callbacks;
     void* _timers;
 };
 

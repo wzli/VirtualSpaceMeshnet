@@ -170,4 +170,10 @@ TEST_CASE("Zero Distance Interior", "[quick_hull]") {
     for (auto& hull_point : hull_points) {
         REQUIRE(hull_points_with_origin.count(hull_point));
     }
+
+    // all-infinite input should not crash and should return the infinite point
+    std::vector<QuickHull::Point> only_origin = {origin};
+    QuickHull::sphereInversion(only_origin, origin);
+    auto only_inf_hull = QuickHull::convexHull(only_origin);
+    REQUIRE(only_inf_hull.size() == 1);
 }

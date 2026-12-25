@@ -100,6 +100,7 @@ std::vector<fb::Offset<Entity>> EgoSphere::receiveEntityUpdates(fb::FlatBufferBu
             continue;
         }
         // update entity in storage only if expiry exists
+        const EntityT* entity_to_forward = &new_entity.entity;
         if (entity->expiry()) {
             if (old_entity == _entities.end()) {
                 old_entity = _entities.emplace(name, std::move(new_entity)).first;
@@ -108,10 +109,11 @@ std::vector<fb::Offset<Entity>> EgoSphere::receiveEntityUpdates(fb::FlatBufferBu
                 old_entity->second = std::move(new_entity);
                 IF_PTR(_logger, log, Logger::TRACE, Error{STRERR(ENTITY_UPDATED)}, entity);
             }
+            entity_to_forward = &old_entity->second.entity;
         }
         // forward entity until hop limit is reached
         if (!entity->hop_limit() || entity->hop_limit() > msg->hops()) {
-            forward_entities.emplace_back(Entity::Pack(fbb, &old_entity->second.entity));
+            forward_entities.emplace_back(Entity::Pack(fbb, entity_to_forward));
         } else {
             IF_PTR(_logger, log, Logger::TRACE, Error{STRERR(ENTITY_HOPS_EXCEEDED)}, entity);
         }

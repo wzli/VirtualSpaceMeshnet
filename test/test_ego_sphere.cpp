@@ -141,6 +141,22 @@ TEST_CASE("Single World", "[ego_sphere]") {
     }
     REQUIRE(error_counts.count("ENTITY_TIMESTAMPS_TRIMMED"));
 
+    // test zero-expiry message-only entity forwarding without storage
+    std::vector<EntityT> msg_only_entities(1);
+    msg_only_entities.back().name = "msg_only";
+    msg_only_entities.back().expiry = 0;
+    msg_only_entities.back().data = {1, 2, 3};
+    mesh_node.offsetRelativeExpiry(msg_only_entities);
+    REQUIRE(msg_only_entities.back().expiry == 0);
+    auto msg_only_forwarded = mesh_node.updateEntities(msg_only_entities);
+    REQUIRE(msg_only_forwarded.size() == 1);
+    REQUIRE(msg_only_forwarded[0].get()->entities());
+    REQUIRE(msg_only_forwarded[0].get()->entities()->LookupByKey("msg_only"));
+    {
+        auto entity_lookup = mesh_node.getEntities();
+        REQUIRE(!entity_lookup.first.count("msg_only"));
+    }
+
 #if 0
     for (const auto& error_count : error_counts) {
         std::cout << error_count.second << " : " << error_count.first << std::endl;

@@ -45,10 +45,12 @@ MeshNode::MeshNode(Config config)
 }
 
 void MeshNode::offsetRelativeExpiry(std::vector<EntityT>& entities) const {
-    // increment expiry of each entity by current time
+    // increment expiry of each entity by current time (preserve 0 as message-only)
     int64_t current_time = _time_sync.getTime();
     for (auto& entity : entities) {
-        entity.expiry += current_time;
+        if (entity.expiry) {
+            entity.expiry += current_time;
+        }
     }
 }
 
@@ -86,7 +88,9 @@ std::vector<MessageBuffer> MeshNode::updateEntities(const std::vector<EntityT>& 
             update_entities();
         }
     }
-    update_entities();
+    if (!entity_offsets.empty()) {
+        update_entities();
+    }
     IF_PTR(_logger, log, Logger::DEBUG, Error{STRERR(ENTITY_UPDATES_SENT)});
     return forwarded_messages;
 }

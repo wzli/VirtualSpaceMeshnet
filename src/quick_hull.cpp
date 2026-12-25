@@ -25,6 +25,9 @@ QuickHull::PointSet QuickHull::convexHull(
             filtered_points.push_back(point);
         }
     }
+    if (filtered_points.empty()) {
+        return hull_points;
+    }
     for (auto n_dims = filtered_points.front().size(); n_dims > 1; --n_dims) {
         // force uniform dimensions
         for (auto& filtered_point : filtered_points) {

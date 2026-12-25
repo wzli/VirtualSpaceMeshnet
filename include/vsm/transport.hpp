@@ -6,6 +6,8 @@ namespace vsm {
 
 class Transport {
 public:
+    virtual ~Transport() = default;
+
     using ReceiverCallback = std::function<void(const void* buffer, size_t len)>;
     using TimerCallback = std::function<void(int timer_id)>;
 

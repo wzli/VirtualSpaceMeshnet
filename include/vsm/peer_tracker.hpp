@@ -31,6 +31,9 @@ struct Peer {
     uint32_t source_sequence = 0;
     uint32_t latch_until = 0;
     uint32_t track_until = 0;
+    bool has_source = false;
+    bool has_info = false;
+    bool latched = false;
 };
 
 class PeerTracker {

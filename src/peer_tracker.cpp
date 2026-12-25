@@ -36,6 +36,7 @@ PeerTracker::ErrorType PeerTracker::latchPeer(const char* address, uint32_t latc
         peer.node_info.address = address;
     }
     peer.latch_until = add32(_node_info.sequence, latch_duration);
+    peer.latched = true;
     IF_PTR(_logger, log, Logger::INFO, Error{STRERR(PEER_LATCHED)}, address);
     return SUCCESS;
 }
@@ -66,19 +67,25 @@ PeerTracker::ErrorType PeerTracker::updatePeer(const NodeInfo* node_info, bool i
     auto& peer = emplace_result.first->second;
     if (emplace_result.second) {
         IF_PTR(_logger, log, Logger::INFO, Error{STRERR(NEW_PEER_DISCOVERED)}, node_info);
+        if (is_source) {
+            peer.source_sequence = node_info->sequence();
+            peer.has_source = true;
+        }
     } else if (is_source) {
         // reset rank factor if any message is directly recieved from source
         peer.track_until = add32(_node_info.sequence, _config.tracking_duration);
-        if (node_info->sequence() <= peer.source_sequence) {
+        if (peer.has_source && node_info->sequence() <= peer.source_sequence) {
             IF_PTR(_logger, log, Logger::DEBUG, Error{STRERR(SOURCE_SEQUENCE_STALE)}, node_info);
             return SOURCE_SEQUENCE_STALE;
         }
         peer.source_sequence = node_info->sequence();
-    } else if (node_info->sequence() <= peer.node_info.sequence) {
+        peer.has_source = true;
+    } else if (peer.has_info && node_info->sequence() <= peer.node_info.sequence) {
         IF_PTR(_logger, log, Logger::DEBUG, Error{STRERR(PEER_SEQUENCE_STALE)}, node_info);
         return PEER_SEQUENCE_STALE;
     }
     node_info->UnPackTo(&(peer.node_info));
+    peer.has_info = true;
     peer.track_until = add32(_node_info.sequence, _config.tracking_duration);
     IF_PTR(_logger, log, Logger::TRACE, Error{STRERR(PEER_UPDATED)}, &peer.node_info,
             sizeof(NodeInfoT));
@@ -93,8 +100,10 @@ int PeerTracker::receivePeerUpdates(const Message* msg) {
     for (auto node_info : *msg->peers()) {
         auto update_error = updatePeer(node_info);
         if (update_error == PEER_IS_SELF) {
-            // catch up to previous known sequence number
-            _node_info.sequence = std::max(_node_info.sequence, node_info->sequence());
+            // catch up to previous known sequence number (ignore UINT32_MAX to avoid stall/wrap)
+            if (node_info->sequence() < std::numeric_limits<uint32_t>::max()) {
+                _node_info.sequence = std::max(_node_info.sequence, node_info->sequence());
+            }
             // respond to peers that contacted this node
             if (msg->source() && msg->source()->address()) {
                 _recipients.emplace_back(msg->source()->address()->c_str());
@@ -116,12 +125,13 @@ void PeerTracker::updatePeerSelections(
     candidate_points.reserve(_peers.size());
     for (auto peer = _peers.begin(); peer != _peers.end();) {
         // add latched peer to selected list
-        if (peer->second.latch_until >= _node_info.sequence) {
+        if (peer->second.latched && peer->second.latch_until >= _node_info.sequence) {
             selected_peers.emplace_back(peer->second.node_info.address);
             _recipients.emplace_back(peer->second.node_info.address);
             ++peer;
             continue;
         }
+        peer->second.latched = false;
         // delete peer if tracking expired
         if (peer->second.track_until < _node_info.sequence) {
             peer = _peers.erase(peer);
@@ -150,8 +160,8 @@ void PeerTracker::updatePeerSelections(
     _recipients.erase(std::unique(_recipients.begin(), _recipients.end()), _recipients.end());
     // swap recipients list with output and clear;
     _recipients.swap(recipients);
-    // tick node sequence
-    ++_node_info.sequence;
+    // tick node sequence without wrapping to 0
+    _node_info.sequence = add32(_node_info.sequence, 1);
     IF_PTR(_logger, log, Logger::TRACE, Error{STRERR(PEER_SELECTIONS_GENERATED)});
 }
 

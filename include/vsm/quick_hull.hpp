@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <limits>
 #include <string>
 #include <vector>
@@ -13,8 +14,12 @@ public:
 
     struct PointHash {
         std::size_t operator()(const Point& point) const {
-            return std::hash<std::string>()(std::string(reinterpret_cast<const char*>(point.data()),
-                    point.size() * sizeof(Point::value_type)));
+            std::size_t seed = point.size();
+            for (const auto& coord : point) {
+                Value normalized = (coord == Value{0}) ? Value{0} : coord;
+                seed ^= std::hash<Value>{}(normalized) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
+            }
+            return seed;
         }
     };
 

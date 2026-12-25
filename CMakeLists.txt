@@ -40,15 +40,15 @@ add_library(vsm
 )
 target_link_libraries(vsm PUBLIC cppzmq-static flatbuffers quickhull)
 
+include(GNUInstallDirs)
 install(
-  TARGETS vsm quickhull EXPORT vsm-targets
+  TARGETS vsm quickhull
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(DIRECTORY include/vsm DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 # add tests
 option(VSM_BUILD_TESTS "Enable the build of tests and samples." OFF)
-set(VSM_BUILD_TESTS ${BUILD_TESTS} CACHE BOOL "Build the tests for VSM")
 
 if(VSM_BUILD_TESTS)
   # Catch2 setup

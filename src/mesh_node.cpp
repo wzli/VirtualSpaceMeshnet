@@ -46,7 +46,11 @@ MeshNode::MeshNode(Config config)
 
 void MeshNode::offsetRelativeExpiry(std::vector<EntityT>& entities) const {
     // increment expiry of each entity by current time (preserve 0 as message-only)
-    int64_t current_time = _time_sync.getTime();
+    int64_t current_time;
+    {
+        const std::lock_guard<std::mutex> lock(_entities_mutex);
+        current_time = _time_sync.getTime();
+    }
     for (auto& entity : entities) {
         if (entity.expiry) {
             entity.expiry += current_time;
@@ -65,13 +69,16 @@ std::vector<MessageBuffer> MeshNode::updateEntities(const std::vector<EntityT>& 
     // lambda function to process a batch of entities to be updated
     const auto update_entities = [&]() {
         // create the flat buffers message
-        fbb_in.Finish(CreateMessage(fbb_in,
-                _time_sync.getTime(),                                  // timestamp
-                0,                                                     // hops
-                NodeInfo::Pack(fbb_in, &_peer_tracker.getNodeInfo()),  // source
-                {},                                                    // peers
-                fbb_in.CreateVector(entity_offsets)                    // entities
-                ));
+        {
+            const std::lock_guard<std::mutex> lock(_entities_mutex);
+            fbb_in.Finish(CreateMessage(fbb_in,
+                    _time_sync.getTime(),                                       // timestamp
+                    0,                                                          // hops
+                    NodeInfo::Pack(fbb_in, &_peer_tracker.getNodeInfo()),       // source
+                    {},                                                         // peers
+                    fbb_in.CreateVectorOfSortedTables<Entity>(&entity_offsets)  // entities
+                    ));
+        }
         auto msg = GetRoot<Message>(fbb_in.GetBufferPointer());
         // process entities in ego_sphere and forward updates to peers
         if (forwardEntityUpdates(fbb_out, msg)) {
@@ -97,34 +104,34 @@ std::vector<MessageBuffer> MeshNode::updateEntities(const std::vector<EntityT>& 
 
 const Message* MeshNode::forwardEntityUpdates(fb::FlatBufferBuilder& fbb, const Message* msg) {
     fbb.Clear();
-    std::vector<fb::Offset<Entity>> forward_entities;
     {
-        // lock and update ego sphere entities
+        // lock and update ego sphere entities, peer state, and forwarding send sequence
         const std::lock_guard<std::mutex> lock(_entities_mutex);
-        forward_entities = _ego_sphere.receiveEntityUpdates(
+        std::vector<fb::Offset<Entity>> forward_entities = _ego_sphere.receiveEntityUpdates(
                 fbb, msg, _peer_tracker, _connected_peers, _time_sync.getTime());
-    }
-    // don't forward updates if spectator
-    if (_spectator || forward_entities.empty()) {
-        return nullptr;
-    }
-    // write forward message
-    fbb.Finish(CreateMessage(fbb,
-            msg->timestamp(),                                   // timestamp
-            msg->hops() + 1,                                    // hops
-            NodeInfo::Pack(fbb, &_peer_tracker.getNodeInfo()),  // source
-            {},                                                 // peers
-            fbb.CreateVector(forward_entities)                  // entities
-            ));
-    // don't send message back to the original source
-    const char* src_addr =
-            msg->source() && msg->source()->address() ? msg->source()->address()->c_str() : nullptr;
-    if (src_addr && _transport->disconnect(src_addr)) {
-        src_addr = nullptr;
-    }
-    _transport->transmit(fbb.GetBufferPointer(), fbb.GetSize());
-    if (src_addr) {
-        _transport->connect(src_addr);
+        // don't forward updates if spectator
+        if (_spectator || forward_entities.empty()) {
+            return nullptr;
+        }
+        // write forward message
+        fbb.Finish(CreateMessage(fbb,
+                msg->timestamp(),                                          // timestamp
+                add32(msg->hops(), 1),                                     // hops
+                NodeInfo::Pack(fbb, &_peer_tracker.getNodeInfo()),         // source
+                {},                                                        // peers
+                fbb.CreateVectorOfSortedTables<Entity>(&forward_entities)  // entities
+                ));
+        // don't send message back to the original source
+        const char* src_addr = msg->source() && msg->source()->address()
+                                       ? msg->source()->address()->c_str()
+                                       : nullptr;
+        if (src_addr && _transport->disconnect(src_addr)) {
+            src_addr = nullptr;
+        }
+        _transport->transmit(fbb.GetBufferPointer(), fbb.GetSize());
+        if (src_addr) {
+            _transport->connect(src_addr);
+        }
     }
     IF_PTR(_logger, log, Logger::DEBUG, Error{STRERR(ENTITY_UPDATES_FORWARDED)},
             fbb.GetBufferPointer(), fbb.GetSize());
@@ -132,71 +139,98 @@ const Message* MeshNode::forwardEntityUpdates(fb::FlatBufferBuilder& fbb, const 
 }
 
 void MeshNode::sendPeerUpdates() {
-    // get peer rankings
-    _peer_tracker.updatePeerSelections(_selected_peers, _recipients_buffer);
-    // write message
-    _fbb.Clear();
-    _peer_offsets.clear();
-    // serialize selected peers
-    for (const auto& selected_peer : _selected_peers) {
-        auto peer = _peer_tracker.getPeers().find(selected_peer);
-        if (peer == _peer_tracker.getPeers().end()) {
-            continue;
+    {
+        const std::lock_guard<std::mutex> lock(_entities_mutex);
+        // get peer rankings
+        _peer_tracker.updatePeerSelections(_selected_peers, _recipients_buffer);
+        // write message
+        _fbb.Clear();
+        _peer_offsets.clear();
+        // serialize selected peers
+        for (const auto& selected_peer : _selected_peers) {
+            auto peer = _peer_tracker.getPeers().find(selected_peer);
+            if (peer == _peer_tracker.getPeers().end()) {
+                continue;
+            }
+            // only fill out peer address if spectator
+            if (_spectator) {
+                auto address = _fbb.CreateString(selected_peer);
+                NodeInfoBuilder node_info_builder(_fbb);
+                node_info_builder.add_address(address);
+                _peer_offsets.emplace_back(node_info_builder.Finish());
+            } else {
+                _peer_offsets.emplace_back(NodeInfo::Pack(_fbb, &peer->second.node_info));
+            }
         }
-        // only fill out peer address if spectator
-        if (_spectator) {
-            NodeInfoBuilder node_info_builder(_fbb);
-            node_info_builder.add_address(_fbb.CreateString(selected_peer));
-            _peer_offsets.emplace_back(node_info_builder.Finish());
-        } else {
-            _peer_offsets.emplace_back(NodeInfo::Pack(_fbb, &peer->second.node_info));
-        }
+        // finish message
+        _fbb.Finish(CreateMessage(_fbb,
+                _time_sync.getTime(),                                          // timestamp
+                1,                                                             // hops
+                NodeInfo::Pack(_fbb, &_peer_tracker.getNodeInfo()),            // source
+                _fbb.CreateVectorOfSortedTables<NodeInfo>(&_peer_offsets)      // peers
+                ));
+        // create iterators for updating connections
+        struct BackAssigner {
+            using value_type = std::string;
+            void push_back(const std::string& address) { assign(address); };
+            std::function<void(const std::string&)> assign;
+        };
+        BackAssigner disconnector{
+                [this](const std::string& addr) { _transport->disconnect(addr.c_str()); }};
+        BackAssigner connector{
+                [this](const std::string& addr) { _transport->connect(addr.c_str()); }};
+        // update transport connections
+        std::set_difference(_connected_peers.begin(), _connected_peers.end(),
+                _recipients_buffer.begin(), _recipients_buffer.end(),
+                std::back_inserter(disconnector));
+        std::set_difference(_recipients_buffer.begin(), _recipients_buffer.end(),
+                _connected_peers.begin(), _connected_peers.end(), std::back_inserter(connector));
+        // send message
+        _transport->transmit(_fbb.GetBufferPointer(), _fbb.GetSize());
+        _connected_peers.swap(_recipients_buffer);
     }
-    // finish message
-    _fbb.Finish(CreateMessage(_fbb,
-            _time_sync.getTime(),                                // timestamp
-            1,                                                   // hops
-            NodeInfo::Pack(_fbb, &_peer_tracker.getNodeInfo()),  // source
-            _fbb.CreateVector(_peer_offsets)                     // peers
-            ));
-    // create iterators for updating connections
-    struct BackAssigner {
-        using value_type = std::string;
-        void push_back(const std::string& address) { assign(address); };
-        std::function<void(const std::string&)> assign;
-    };
-    BackAssigner disconnector{
-            [this](const std::string& addr) { _transport->disconnect(addr.c_str()); }};
-    BackAssigner connector{[this](const std::string& addr) { _transport->connect(addr.c_str()); }};
-    // update transport connections
-    std::set_difference(_connected_peers.begin(), _connected_peers.end(),
-            _recipients_buffer.begin(), _recipients_buffer.end(), std::back_inserter(disconnector));
-    std::set_difference(_recipients_buffer.begin(), _recipients_buffer.end(),
-            _connected_peers.begin(), _connected_peers.end(), std::back_inserter(connector));
-    // send message
-    _transport->transmit(_fbb.GetBufferPointer(), _fbb.GetSize());
-    _connected_peers.swap(_recipients_buffer);
     IF_PTR(_logger, log, Logger::DEBUG, Error{STRERR(PEER_UPDATES_SENT)}, _fbb.GetBufferPointer(),
             _fbb.GetSize());
 }
 
 void MeshNode::receiveMessageHandler(const void* buffer, size_t len) {
     auto buf = static_cast<const uint8_t*>(buffer);
-    auto msg = GetRoot<Message>(buf);
     Verifier verifier(buf, len);
-#ifdef FLATBUFFERS_TRACK_VERIFIER_BUFFER_SIZE
-    len = verifier.GetComputedSize();
-#endif
-    if (!msg->Verify(verifier)) {
+    if (!buf || !verifier.VerifyBuffer<Message>(nullptr)) {
         Error error{STRERR(MESSAGE_VERIFY_FAIL)};
         IF_PTR(_logger, log, Logger::WARN, error, buffer, len);
         return;
     }
-    switch (_peer_tracker.updatePeer(msg->source(), true)) {
+#ifdef FLATBUFFERS_TRACK_VERIFIER_BUFFER_SIZE
+    len = verifier.GetComputedSize();
+#endif
+    auto msg = GetRoot<Message>(buf);
+    PeerTracker::ErrorType source_status;
+    bool time_synced = false;
+    int peers_updated = 0;
+    {
+        const std::lock_guard<std::mutex> lock(_entities_mutex);
+        source_status = _peer_tracker.updatePeer(msg->source(), true);
+        switch (source_status) {
+            case PeerTracker::SUCCESS:
+                if (msg->hops() == 1 && msg->timestamp() > 0) {
+                    double weight = 1.0 / (1 + _connected_peers.size());
+                    _time_sync.syncTime(msg->timestamp(), weight);
+                    time_synced = true;
+                }
+                // fall through
+            case PeerTracker::PEER_IS_NULL:
+            case PeerTracker::PEER_ADDRESS_MISSING:
+            case PeerTracker::PEER_COORDINATES_MISSING:
+                peers_updated = _peer_tracker.receivePeerUpdates(msg);
+                // fall through
+            default:
+                break;
+        }
+    }
+    switch (source_status) {
         case PeerTracker::SUCCESS:
-            if (msg->hops() == 1 && msg->timestamp() > 0) {
-                float weight = 1.0f / (1 + _connected_peers.size());
-                _time_sync.syncTime(msg->timestamp(), weight);
+            if (time_synced) {
                 IF_PTR(_logger, log, Logger::TRACE, Error{STRERR(TIME_SYNCED)}, buffer, len);
             }
             IF_PTR(_logger, log, Logger::TRACE, Error{STRERR(SOURCE_UPDATE_RECEIVED)}, buffer, len);
@@ -204,7 +238,7 @@ void MeshNode::receiveMessageHandler(const void* buffer, size_t len) {
         case PeerTracker::PEER_IS_NULL:
         case PeerTracker::PEER_ADDRESS_MISSING:
         case PeerTracker::PEER_COORDINATES_MISSING:
-            if (_peer_tracker.receivePeerUpdates(msg) > 0) {
+            if (peers_updated > 0) {
                 Error error{STRERR(PEER_UPDATES_RECEIVED)};
                 IF_PTR(_logger, log, Logger::TRACE, error, buffer, len);
             }
